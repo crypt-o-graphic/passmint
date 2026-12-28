@@ -4,7 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { strToU8, zipSync } from "fflate";
 import { OAuth2Server } from "oauth2-mock-server";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { CLAUDE_CLIENT_IDS } from "../src/auth/tokens.js";
 import { loadConfig } from "../src/config.js";
@@ -131,6 +131,93 @@ describe("web login", () => {
   });
 });
 
+describe("web sessions follow Authentik", () => {
+  const me = (browser: Browser) => browser.fetch(`${base}/api/v1/me`);
+  /** Makes every session look like it was last checked a while ago. */
+  const age = (interval: string) =>
+    db.query(`UPDATE sessions SET checked_at = now() - interval '${interval}'`);
+  const checkedRecently = async () =>
+    (
+      await db.query<{ ok: boolean }>(
+        "SELECT checked_at > now() - interval '1 minute' AS ok FROM sessions",
+      )
+    ).every((r) => r.ok);
+  beforeEach(() => db.query("DELETE FROM sessions"));
+  afterEach(() => {
+    groups = ["passmint-users"];
+  });
+
+  it("asks Authentik again after an hour, and keeps the session when all is well", async () => {
+    const { browser } = await login();
+    await age("59 minutes");
+    expect((await me(browser)).status).toBe(200);
+    expect(await checkedRecently()).toBe(false); // not asked yet
+    await age("2 hours");
+    expect((await me(browser)).status).toBe(200);
+    expect(await checkedRecently()).toBe(true);
+    // The refresh token was replaced, and the new one works next time.
+    await age("2 hours");
+    expect((await me(browser)).status).toBe(200);
+  });
+
+  it("ends the session of someone taken out of the group", async () => {
+    const { browser } = await login();
+    groups = ["other-group"];
+    expect((await me(browser)).status).toBe(200); // within the hour
+    await age("2 hours");
+    expect((await me(browser)).status).toBe(401);
+    groups = ["passmint-users"];
+    expect((await me(browser)).status).toBe(401); // gone for good: they sign in again
+  });
+
+  it("ends a session that has no refresh token, such as one from before this check", async () => {
+    const { browser } = await login();
+    await db.query("UPDATE sessions SET refresh_token = NULL");
+    await age("2 hours");
+    expect((await me(browser)).status).toBe(401);
+  });
+
+  it("checks once when several requests arrive together", async () => {
+    const { browser } = await login();
+    await age("2 hours");
+    const all = await Promise.all([me(browser), me(browser), me(browser), me(browser)]);
+    expect(all.map((r) => r.status)).toEqual([200, 200, 200, 200]);
+  });
+
+  it("rides out Authentik being down for a day, not longer", async () => {
+    const { browser } = await login();
+    const down = (response: { statusCode: number; body: unknown }) => {
+      response.statusCode = 503;
+      response.body = { detail: "upstream unavailable" };
+    };
+    oidc.service.on("beforeResponse", down);
+    try {
+      await age("2 hours");
+      expect((await me(browser)).status).toBe(200);
+      expect(await checkedRecently()).toBe(false); // let through, not vouched for
+      await age("2 days");
+      expect((await me(browser)).status).toBe(401);
+    } finally {
+      oidc.service.off("beforeResponse", down);
+    }
+    expect((await me(browser)).status).toBe(200); // Authentik is back, and still says yes
+  });
+
+  it("ends a session whose stored refresh token can't be read", async () => {
+    const { browser } = await login();
+    await db.query("UPDATE sessions SET refresh_token = 'unreadable'");
+    await age("2 hours");
+    expect((await me(browser)).status).toBe(401);
+  });
+
+  it("keeps the refresh token unreadable in the database", async () => {
+    await login();
+    const [row] = await db.query<{ refresh_token: string }>("SELECT refresh_token FROM sessions");
+    expect(row?.refresh_token).toBeTruthy();
+    expect(row?.refresh_token).not.toMatch(/^ey|\./);
+  });
+});
+
 describe("REST API", () => {
   it("requires auth, and CSRF header for cookie writes", async () => {
     expect((await fetch(`${base}/api/v1/passes`)).status).toBe(401);
@@ -143,17 +230,11 @@ describe("REST API", () => {
     expect(res.status).toBe(403);
   });
 
-  it("uploads, saves, mints and downloads with an API token", async () => {
+  it("uploads, saves, mints and downloads from the website", async () => {
     const { browser } = await login();
     const { csrf } = await json(await browser.fetch(`${base}/api/v1/me`));
-    const created = await browser.fetch(`${base}/api/v1/tokens`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-passmint-csrf": csrf },
-      body: JSON.stringify({ name: "cli" }),
-    });
-    const { token } = await json(created);
-    expect(token).toMatch(/^pm_/);
-    const auth = { authorization: `Bearer ${token}` };
+    const auth = { "x-passmint-csrf": csrf };
+    const fetch = (url: string, init?: RequestInit) => browser.fetch(url, init);
 
     const upload = await fetch(`${base}/api/v1/assets?kind=image&filename=icon.png`, {
       method: "POST",
@@ -183,7 +264,7 @@ describe("REST API", () => {
     });
     const { mint } = await json(minted);
     // Download links need the owner's login: no session bounces to Authentik first.
-    const anonymous = await fetch(mint.download_url, { redirect: "manual" });
+    const anonymous = await globalThis.fetch(mint.download_url, { redirect: "manual" });
     expect(anonymous.status).toBe(302);
     expect(anonymous.headers.get("location")).toContain("/auth/login?next=%2Fd%2F");
     expect((await browser.fetch(mint.download_url)).status).toBe(200);
@@ -194,9 +275,11 @@ describe("REST API", () => {
     } finally {
       sub = "authentik-user-1";
     }
+    // Personal API tokens are gone: a bearer token has to be one of Authentik's.
     expect(
       (await fetch(mint.download_url, { headers: { authorization: "Bearer pm_wrong" } })).status,
     ).toBe(401);
+    expect((await fetch(`${base}/api/v1/tokens`)).status).toBe(404);
 
     const download = await fetch(mint.download_url, { headers: auth });
     expect(download.status).toBe(200);
@@ -210,14 +293,6 @@ describe("REST API", () => {
     // Assets are served sandboxed, so an uploaded SVG cannot script our origin.
     const content = await fetch(`${base}/api/v1/assets/${asset.id}/content`, { headers: auth });
     expect(content.headers.get("content-security-policy")).toContain("sandbox");
-
-    // API tokens cannot mint more API tokens.
-    const nested = await fetch(`${base}/api/v1/tokens`, {
-      method: "POST",
-      headers: { ...auth, "content-type": "application/json" },
-      body: "{}",
-    });
-    expect(nested.status).toBe(403);
   });
 
   it("stamps a zip posted as the request body", async () => {
@@ -316,18 +391,9 @@ describe("MCP with tokens from Authentik", () => {
     }
   });
 
-  it("accepts Claude, Claude Code and API tokens", async () => {
+  it("accepts Claude and Claude Code", async () => {
     expect((await listTools(await claudeToken())).status).toBe(200);
     expect((await listTools(await claudeToken({ aud: CLAUDE_CLIENT_IDS[1] }))).status).toBe(200);
-    const { browser } = await login();
-    const { csrf, user } = await json(await browser.fetch(`${base}/api/v1/me`));
-    expect(user.username).toBe("user-authentik-user-1");
-    const created = await browser.fetch(`${base}/api/v1/tokens`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-passmint-csrf": csrf },
-      body: JSON.stringify({ name: "other client" }),
-    });
-    expect((await listTools((await json(created)).token)).status).toBe(200);
   });
 
   it("refuses tokens that aren't valid here", async () => {

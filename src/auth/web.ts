@@ -1,26 +1,37 @@
 import type { NextFunction, Request, Response } from "express";
 import * as oidc from "openid-client";
 import type { Config } from "../config.js";
-import { randomToken, safeEqual, sha256 } from "../lib/crypto.js";
+import { open, randomToken, safeEqual, seal, sha256 } from "../lib/crypto.js";
 import { log } from "../lib/log.js";
 import type { Services, User } from "../services.js";
 
 export const SESSION_COOKIE = "pm_session";
 const LOGIN_COOKIE = "pm_login";
 const SESSION_DAYS = 30;
+const SEAL = "session refresh token";
+/** How long a session goes before Authentik is asked again; also how long Claude's tokens last. */
+const RECHECK = "1 hour";
+/** How long a session survives Authentik being unreachable. */
+const GRACE = "1 day";
 
 declare module "express-serve-static-core" {
   interface Request {
     user?: User;
-    /** How the request authenticated: a browser session, an API token, or an OAuth token. */
-    via?: "session" | "api-token" | "oauth";
+    /** How the request authenticated: a browser session, or one of Claude's tokens. */
+    via?: "session" | "oauth";
     csrf?: string;
   }
 }
 
-/** Login with Authentik (any OIDC provider): authorization code + PKCE, then a server session. */
+/**
+ * Login with Authentik (any OIDC provider): authorization code + PKCE, then a server session.
+ *
+ * The session is only a cookie for the browser. Every hour it asks Authentik again, with the
+ * refresh token from login, whether the person is still active and still in an allowed group.
+ */
 export class WebAuth {
   private discovered?: Promise<oidc.Configuration>;
+  private readonly rechecks = new Map<string, Promise<boolean>>();
 
   constructor(
     private readonly config: Config,
@@ -70,7 +81,8 @@ export class WebAuth {
     });
     const url = oidc.buildAuthorizationUrl(config, {
       redirect_uri: this.callbackUrl,
-      scope: "openid profile email",
+      // offline_access is what gets the refresh token the hourly check uses.
+      scope: "openid profile email offline_access",
       code_challenge: await oidc.calculatePKCECodeChallenge(verifier),
       code_challenge_method: "S256",
       state,
@@ -99,6 +111,7 @@ export class WebAuth {
     }
     const config = await this.oidcConfig();
     let claims: oidc.IDToken;
+    let refreshToken: string | undefined;
     try {
       const current = new URL(req.originalUrl, this.config.publicUrl);
       const tokens = await oidc.authorizationCodeGrant(config, current, {
@@ -110,6 +123,7 @@ export class WebAuth {
       const idClaims = tokens.claims();
       if (!idClaims) throw new Error("no id_token claims");
       claims = idClaims;
+      refreshToken = tokens.refresh_token;
     } catch (error) {
       log.warn({ err: (error as Error).message }, "oidc callback failed");
       res
@@ -123,9 +137,7 @@ export class WebAuth {
       return;
     }
 
-    const groups = Array.isArray(claims.groups) ? (claims.groups as string[]) : [];
-    const allowed = this.config.oidc.allowedGroups;
-    if (allowed.length && !groups.some((g) => allowed.includes(g))) {
+    if (!this.inAllowedGroup(claims.groups)) {
       log.info({ sub: claims.sub }, "login refused: not in an allowed group");
       res
         .status(403)
@@ -143,19 +155,80 @@ export class WebAuth {
       email: typeof claims.email === "string" ? claims.email : null,
       name: typeof claims.name === "string" ? claims.name : null,
     });
-    await this.startSession(res, user.id);
+    if (!refreshToken)
+      log.warn("no refresh token from the provider: this session will ask to sign in again hourly");
+    await this.startSession(res, user.id, refreshToken);
     log.info({ user: user.id }, "login");
     res.redirect(302, pending.next);
   };
 
-  async startSession(res: Response, userId: string): Promise<string> {
+  private inAllowedGroup(groups: unknown): boolean {
+    const allowed = this.config.oidc.allowedGroups;
+    return !allowed.length || (Array.isArray(groups) && groups.some((g) => allowed.includes(g)));
+  }
+
+  async startSession(res: Response, userId: string, refreshToken?: string): Promise<string> {
     const token = randomToken(32);
     await this.services.deps.db.query(
-      "INSERT INTO sessions (token_hash, user_id, csrf, expires_at) VALUES ($1, $2, $3, $4)",
-      [sha256(token), userId, randomToken(16), new Date(Date.now() + SESSION_DAYS * 86_400_000)],
+      `INSERT INTO sessions (token_hash, user_id, csrf, expires_at, refresh_token, checked_at)
+       VALUES ($1, $2, $3, $4, $5, now())`,
+      [
+        sha256(token),
+        userId,
+        randomToken(16),
+        new Date(Date.now() + SESSION_DAYS * 86_400_000),
+        refreshToken ? seal(this.config.secret, SEAL, refreshToken) : null,
+      ],
     );
     res.cookie(SESSION_COOKIE, token, this.cookieOptions(SESSION_DAYS * 86_400_000));
     return token;
+  }
+
+  /** One check at a time per session: Authentik replaces the refresh token on each use. */
+  private recheck(hash: string, row: SessionRow, user: User): Promise<boolean> {
+    let pending = this.rechecks.get(hash);
+    if (!pending) {
+      pending = this.askAgain(hash, row, user).finally(() => this.rechecks.delete(hash));
+      this.rechecks.set(hash, pending);
+    }
+    return pending;
+  }
+
+  /** Asks Authentik whether this person may still use Passmint. Ends the session if not. */
+  private async askAgain(hash: string, row: SessionRow, user: User): Promise<boolean> {
+    const db = this.services.deps.db;
+    const end = async (why: string) => {
+      log.info({ user: user.id }, `session ended: ${why}`);
+      await db.query("DELETE FROM sessions WHERE token_hash = $1", [hash]);
+      return false;
+    };
+    const refreshToken = row.refresh_token && open(this.config.secret, SEAL, row.refresh_token);
+    if (!refreshToken) return end("it has to sign in again to be checked");
+    let groups: unknown;
+    let next: string;
+    try {
+      const config = await this.oidcConfig();
+      const tokens = await oidc.refreshTokenGrant(config, refreshToken);
+      let claims: Record<string, unknown> | undefined = tokens.claims();
+      if (!Array.isArray(claims?.groups))
+        claims = await oidc.fetchUserInfo(config, tokens.access_token, user.sub);
+      if (claims.sub !== user.sub) return end("Authentik answered for someone else");
+      groups = claims.groups;
+      next = tokens.refresh_token ?? refreshToken;
+    } catch (error) {
+      // Authentik's own "no": the account is disabled or deleted, or the login was revoked.
+      if (error instanceof oidc.ResponseBodyError && error.error === "invalid_grant")
+        return end("Authentik no longer vouches for it");
+      // Authentik can't be reached. Don't sign everyone out over a blip, but not for ever either.
+      log.warn({ err: (error as Error).message }, "could not recheck a session with Authentik");
+      return row.in_grace;
+    }
+    if (!this.inAllowedGroup(groups)) return end("no longer in an allowed group");
+    await db.query(
+      "UPDATE sessions SET refresh_token = $2, checked_at = now() WHERE token_hash = $1",
+      [hash, seal(this.config.secret, SEAL, next)],
+    );
+    return true;
   }
 
   /** POST /auth/logout */
@@ -174,14 +247,18 @@ export class WebAuth {
   loadSession = async (req: Request, _res: Response, next: NextFunction) => {
     const token = req.cookies?.[SESSION_COOKIE];
     if (typeof token === "string" && token.length < 200) {
-      const rows = await this.services.deps.db.query<{ user_id: string; csrf: string }>(
-        "SELECT user_id, csrf FROM sessions WHERE token_hash = $1 AND expires_at > now()",
-        [sha256(token)],
+      const hash = sha256(token);
+      const rows = await this.services.deps.db.query<SessionRow>(
+        `SELECT user_id, csrf, refresh_token,
+           coalesce(checked_at > now() - interval '${RECHECK}', false) AS fresh,
+           coalesce(checked_at > now() - interval '${GRACE}', false) AS in_grace
+         FROM sessions WHERE token_hash = $1 AND expires_at > now()`,
+        [hash],
       );
       const row = rows[0];
       if (row) {
         const user = await this.services.getUser(row.user_id);
-        if (user) {
+        if (user && (row.fresh || (await this.recheck(hash, row, user)))) {
           req.user = user;
           req.via = "session";
           req.csrf = row.csrf;
@@ -190,6 +267,14 @@ export class WebAuth {
     }
     next();
   };
+}
+
+interface SessionRow {
+  user_id: string;
+  csrf: string;
+  refresh_token: string | null;
+  fresh: boolean;
+  in_grace: boolean;
 }
 
 /** Only same-site relative paths, so a crafted login link cannot bounce users elsewhere. */

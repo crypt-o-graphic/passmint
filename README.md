@@ -4,7 +4,6 @@ Mint signed Apple Wallet passes (`.pkpass`) for friends. One container serves:
 
 - **Web UI** (React + Fluent UI 9): design a pass field by field with a live preview, upload art,
   mint, and share a QR code or link that opens "Add to Apple Wallet" on an iPhone.
-- **REST API** at `/api/v1`, with personal API tokens.
 - **MCP server** at `/mcp` (Streamable HTTP) with Authentik sign-in for Claude, so agents can make
   passes on a user's behalf.
 
@@ -33,7 +32,7 @@ server, so nobody else needs it.
 
 Connect: `claude mcp add --transport http passmint https://pass.example.com/mcp`, or add
 the same URL as a custom connector in Claude. The first call opens Authentik to sign in and
-approve. Other MCP clients can send a personal API token as `Authorization: Bearer pm_…`.
+approve. Only Claude and Claude Code can connect.
 
 ### How MCP auth works
 
@@ -76,7 +75,7 @@ that accepts one file and expires after 15 minutes.
 | `S3_BUCKET`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | optional S3 storage                                                   |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`                  | Authentik provider                                                    |
 | `OIDC_ALLOWED_GROUPS`                                                  | comma-separated; users must be in one (the `groups` claim)            |
-| `MCP_AUTH_ISSUER`, `MCP_AUTH_JWKS_URL`                                 | checks Claude's tokens; empty allows only API tokens at `/mcp`        |
+| `MCP_AUTH_ISSUER`, `MCP_AUTH_JWKS_URL`                                 | checks Claude's tokens; empty closes `/mcp`                           |
 | `MCP_AUTH_CLIENT_IDS`                                                  | OAuth clients to accept; default Claude and Claude Code               |
 | `APPLE_TEAM_ID`, `APPLE_PASS_TYPE_ID`                                  | from the Apple developer account                                      |
 | `SIGNER_P12_PATH`, `SIGNER_P12_PASSWORD`                               | the Pass Type ID cert + key (or `SIGNER_CERT_PATH`/`SIGNER_KEY_PATH`) |

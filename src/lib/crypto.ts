@@ -1,4 +1,11 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createHmac,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
 
 export function randomToken(bytes = 32): string {
   return randomBytes(bytes).toString("base64url");
@@ -54,6 +61,28 @@ export function verifyToken<T extends { e: number }>(
   }
   if (claims.p !== purpose || typeof claims.e !== "number" || now >= claims.e) return null;
   return claims;
+}
+
+const sealKey = (secret: string, purpose: string) =>
+  createHash("sha256").update(`${purpose}\0${secret}`).digest();
+
+/** Encrypts a small secret for storage (AES-256-GCM). Only `open` with the same purpose reads it. */
+export function seal(secret: string, purpose: string, value: string): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", sealKey(secret, purpose), iv);
+  const data = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), data]).toString("base64url");
+}
+
+export function open(secret: string, purpose: string, sealed: string): string | null {
+  try {
+    const raw = Buffer.from(sealed, "base64url");
+    const decipher = createDecipheriv("aes-256-gcm", sealKey(secret, purpose), raw.subarray(0, 12));
+    decipher.setAuthTag(raw.subarray(12, 28));
+    return Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString("utf8");
+  } catch {
+    return null;
+  }
 }
 
 /** Quotes a value for POSIX shells. */

@@ -139,7 +139,7 @@ export function createApp({ services, webDist }: AppOptions) {
 
   const api = express.Router();
 
-  // Session cookie (the web UI) or Bearer token (API tokens and OAuth access tokens).
+  // Session cookie (the web UI) or one of Claude's tokens from Authentik.
   api.use((req, res, next) => {
     if (req.headers.authorization) {
       bearer.require(req, res, next);
@@ -317,28 +317,6 @@ export function createApp({ services, webDist }: AppOptions) {
     "/mints/:id",
     json(async (req) => {
       if (!(await services.deleteMint(userId(req), param(req, "id"))))
-        throw new UserError("not found", 404);
-      return { deleted: param(req, "id") };
-    }),
-  );
-
-  api.get(
-    "/tokens",
-    json(async (req) => ({ tokens: await services.listApiTokens(userId(req)) })),
-  );
-  api.post(
-    "/tokens",
-    jsonBody,
-    json(async (req) => {
-      if (req.via !== "session")
-        throw new UserError("API tokens can only be created from the web UI", 403);
-      return services.createApiToken(userId(req), String(req.body?.name ?? "token"));
-    }),
-  );
-  api.delete(
-    "/tokens/:id",
-    json(async (req) => {
-      if (!(await services.deleteApiToken(userId(req), param(req, "id"))))
         throw new UserError("not found", 404);
       return { deleted: param(req, "id") };
     }),

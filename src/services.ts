@@ -139,53 +139,6 @@ export class Services {
     return rows[0] ?? null;
   }
 
-  // --------------------------------------------------------------- tokens
-
-  async createApiToken(userId: string, name: string): Promise<{ id: string; token: string }> {
-    const token = `pm_${randomToken(30)}`;
-    const id = newId("tok");
-    await this.deps.db.query(
-      "INSERT INTO api_tokens (id, user_id, name, token_hash) VALUES ($1, $2, $3, $4)",
-      [id, userId, name.slice(0, 100) || "token", sha256(token)],
-    );
-    return { id, token };
-  }
-
-  async listApiTokens(userId: string) {
-    const rows = await this.deps.db.query<{
-      id: string;
-      name: string;
-      created_at: unknown;
-      last_used_at: unknown;
-    }>(
-      "SELECT id, name, created_at, last_used_at FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC",
-      [userId],
-    );
-    return rows.map((r) => ({
-      ...r,
-      created_at: iso(r.created_at),
-      last_used_at: r.last_used_at ? iso(r.last_used_at) : null,
-    }));
-  }
-
-  async deleteApiToken(userId: string, id: string): Promise<boolean> {
-    const rows = await this.deps.db.query(
-      "DELETE FROM api_tokens WHERE id = $1 AND user_id = $2 RETURNING id",
-      [id, userId],
-    );
-    return rows.length > 0;
-  }
-
-  async userForApiToken(token: string): Promise<User | null> {
-    const rows = await this.deps.db.query<User>(
-      `UPDATE api_tokens SET last_used_at = now() WHERE token_hash = $1
-       RETURNING user_id AS id`,
-      [sha256(token)],
-    );
-    const row = rows[0];
-    return row ? this.getUser(row.id) : null;
-  }
-
   // --------------------------------------------------------------- assets
 
   /** Stores an uploaded file. Images are checked and measured; bundles are checked as zips. */

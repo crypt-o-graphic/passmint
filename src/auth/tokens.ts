@@ -22,9 +22,8 @@ class Refused extends Error {
 }
 
 /**
- * Bearer tokens, which come from two places. Authentik issues Claude's (a JWT); Passmint only
- * checks those and has no token endpoint of its own. Personal API tokens (`pm_…`) are made on the
- * website, for scripts and for other clients.
+ * Bearer tokens. Authentik issues every one of them, to Claude (a JWT); Passmint only checks them
+ * and has no tokens of its own.
  *
  * Authentik's entries for Claude can be shared between MCP servers, so a genuine token may still
  * be meant for another one. The scope and group checks are what keep such a token out.
@@ -62,7 +61,7 @@ export class BearerTokens {
   metadata: RequestHandler = (_req, res) => {
     const { mcpAuth, publicUrl } = this.services.config;
     if (!mcpAuth) {
-      res.status(404).json({ error: "MCP sign-in is not configured; use an API token" });
+      res.status(404).json({ error: "MCP sign-in is not configured" });
       return;
     }
     res.setHeader("Access-Control-Allow-Origin", "*");
@@ -78,13 +77,6 @@ export class BearerTokens {
   private async authenticate(req: Request): Promise<void> {
     const token = /^bearer +(\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
     if (!token) throw new Refused(401, "invalid_token", "send Authorization: Bearer <token>");
-    if (token.startsWith("pm_")) {
-      const user = await this.services.userForApiToken(token);
-      if (!user) throw new Refused(401, "invalid_token", "unknown API token");
-      req.user = user;
-      req.via = "api-token";
-      return;
-    }
     const claims = await this.verify(token);
     const text = (value: unknown) => (typeof value === "string" && value ? value : null);
     req.user = await this.services.userForClaims({
