@@ -229,25 +229,3 @@ describe("upload links", () => {
     );
   });
 });
-
-describe("cleanup", () => {
-  it("drops OAuth registrations nobody consented to within a day, keeps used ones", async () => {
-    const db = svc.deps.db;
-    await db.query(
-      `INSERT INTO oauth_clients (client_id, info, created_at) VALUES
-       ('mcpc_stale', '{}', now() - interval '2 days'),
-       ('mcpc_fresh', '{}', now()),
-       ('mcpc_used', '{}', now() - interval '2 days')`,
-    );
-    await db.query(
-      `INSERT INTO oauth_tokens (token_hash, kind, client_id, user_id, scopes, expires_at)
-       VALUES ('h', 'refresh', 'mcpc_used', $1, 'passmint', now() + interval '1 day')`,
-      [userId],
-    );
-    await svc.cleanup();
-    const left = await db.query<{ client_id: string }>(
-      "SELECT client_id FROM oauth_clients WHERE client_id LIKE 'mcpc_%' ORDER BY client_id",
-    );
-    expect(left.map((r) => r.client_id)).toEqual(["mcpc_fresh", "mcpc_used"]);
-  });
-});

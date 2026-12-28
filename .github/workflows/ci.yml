@@ -26,6 +26,7 @@ jobs:
       - name: Lint Helm chart
         run: |
           helm lint chart/passmint \
+            --set 'mcpAuth.issuer=https://auth.example.com/,mcpAuth.jwksUrl=https://auth.example.com/jwks/,oidc.allowedGroups={g}' \
             --set oidc.issuer=https://auth.example.com/,oidc.clientId=x,apple.teamId=ABCDE12345,apple.passTypeId=pass.com.example
 
   docker:

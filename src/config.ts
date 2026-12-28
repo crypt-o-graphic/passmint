@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { CLAUDE_CLIENT_IDS } from "./auth/tokens.js";
 
 /** Everything the server reads from its environment, resolved once at startup. */
 export interface Config {
@@ -19,6 +20,14 @@ export interface Config {
     /** Accept plain-http issuers (tests and local dev only). */
     allowInsecure: boolean;
   };
+  /** Checks the access tokens Authentik issues to Claude. Null leaves /mcp to API tokens only. */
+  mcpAuth: {
+    /** The tokens' `iss` claim, exactly. */
+    issuer: string;
+    jwksUrl: string;
+    /** OAuth clients whose tokens are accepted. */
+    clientIds: string[];
+  } | null;
   storage:
     | { kind: "fs"; dir: string }
     | {
@@ -64,6 +73,28 @@ function secretEnv(name: string, fallback?: string): string {
   return env(name, fallback);
 }
 
+function listEnv(name: string): string[] {
+  return env(name, "")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function mcpAuth(): Config["mcpAuth"] {
+  const issuer = env("MCP_AUTH_ISSUER", "");
+  if (!issuer) return null;
+  // Claude's Authentik entries are shared between MCP servers, so without a group check anyone
+  // allowed to use another server could use this one.
+  if (!listEnv("OIDC_ALLOWED_GROUPS").length)
+    throw new Error("MCP_AUTH_ISSUER needs OIDC_ALLOWED_GROUPS to name at least one group");
+  const clientIds = listEnv("MCP_AUTH_CLIENT_IDS");
+  return {
+    issuer,
+    jwksUrl: env("MCP_AUTH_JWKS_URL"),
+    clientIds: clientIds.length ? clientIds : CLAUDE_CLIENT_IDS,
+  };
+}
+
 export function loadConfig(): Config {
   const publicUrl = env("PUBLIC_URL", "http://localhost:8080").replace(/\/+$/, "");
   const s3Bucket = process.env.S3_BUCKET;
@@ -77,12 +108,10 @@ export function loadConfig(): Config {
       issuer: env("OIDC_ISSUER"),
       clientId: env("OIDC_CLIENT_ID"),
       clientSecret: secretEnv("OIDC_CLIENT_SECRET"),
-      allowedGroups: env("OIDC_ALLOWED_GROUPS", "")
-        .split(",")
-        .map((g) => g.trim())
-        .filter(Boolean),
+      allowedGroups: listEnv("OIDC_ALLOWED_GROUPS"),
       allowInsecure: env("OIDC_ALLOW_INSECURE", "false") === "true",
     },
+    mcpAuth: mcpAuth(),
     storage: s3Bucket
       ? {
           kind: "s3",

@@ -17,7 +17,9 @@ function makeCert(
 ) {
   const cert = forge.pki.createCertificate();
   cert.publicKey = publicKey;
-  cert.serialNumber = `0${forge.util.bytesToHex(forge.random.getBytesSync(8))}`;
+  // Starts with 01 so it is always minimal DER. A leading zero byte gets re-encoded when the pass
+  // is signed, which breaks the certificate's own signature.
+  cert.serialNumber = `01${forge.util.bytesToHex(forge.random.getBytesSync(8))}`;
   cert.validity.notBefore = new Date(Date.now() - 86_400_000);
   cert.validity.notAfter = new Date(Date.now() + 365 * 86_400_000);
   cert.setSubject(subject);
@@ -75,6 +77,7 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
       allowedGroups: [],
       allowInsecure: true,
     },
+    mcpAuth: null,
     storage: { kind: "fs", dir: join(dir, "blobs") },
     signing: {
       teamId: TEST_TEAM_ID,

@@ -1,10 +1,5 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
-import {
-  getOAuthProtectedResourceMetadataUrl,
-  mcpAuthRouter,
-} from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import cookieParser from "cookie-parser";
 import express, {
@@ -13,7 +8,7 @@ import express, {
   type RequestHandler,
   type Response,
 } from "express";
-import { PassmintOAuth, SCOPE } from "./auth/oauth.js";
+import { BearerTokens } from "./auth/tokens.js";
 import { WebAuth } from "./auth/web.js";
 import { log } from "./lib/log.js";
 import { createMcpServer } from "./mcp/server.js";
@@ -77,10 +72,9 @@ export function createApp({ services, webDist }: AppOptions) {
   app.disable("x-powered-by");
   app.set("trust proxy", true);
 
-  const oauth = new PassmintOAuth(services);
+  const bearer = new BearerTokens(services);
   const web = new WebAuth(config, services);
   const mcpUrl = new URL(`${config.publicUrl}/mcp`);
-  const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(mcpUrl);
 
   app.use((_req, res, next) => {
     res.setHeader("Referrer-Policy", "same-origin");
@@ -92,16 +86,8 @@ export function createApp({ services, webDist }: AppOptions) {
     res.json({ ok: true });
   });
 
-  // OAuth 2.1 authorization server for MCP clients: metadata, /authorize, /token, /register, /revoke.
-  app.use(
-    mcpAuthRouter({
-      provider: oauth,
-      issuerUrl: new URL(config.publicUrl),
-      resourceServerUrl: mcpUrl,
-      scopesSupported: [SCOPE],
-      resourceName: "Passmint",
-    }),
-  );
+  // Tells MCP clients to sign in at Authentik.
+  app.get(BearerTokens.METADATA_PATH, bearer.metadata);
 
   app.use(cookieParser(config.secret));
   app.use(web.loadSession);
@@ -109,12 +95,6 @@ export function createApp({ services, webDist }: AppOptions) {
   app.get("/auth/login", wrap(web.login));
   app.get("/auth/callback", wrap(web.callback));
   app.post("/auth/logout", wrap(web.logout));
-  app.get("/oauth/consent", wrap(oauth.showConsent));
-  app.post(
-    "/oauth/consent",
-    express.urlencoded({ extended: false, limit: "8kb" }),
-    wrap(oauth.submitConsent),
-  );
 
   // ------------------------------------------------ token-addressed links (no login needed)
 
@@ -136,17 +116,9 @@ export function createApp({ services, webDist }: AppOptions) {
 
   app.get(
     "/d/:token",
+    bearer.ifSent,
     wrap(async (req, res) => {
-      let userId = req.user?.id;
-      if (req.headers.authorization?.toLowerCase().startsWith("bearer ")) {
-        try {
-          const auth = await oauth.verifyAccessToken(req.headers.authorization.slice(7).trim());
-          userId = typeof auth.extra?.userId === "string" ? auth.extra.userId : undefined;
-        } catch {
-          res.status(401).json({ error: "invalid bearer token" });
-          return;
-        }
-      }
+      const userId = req.user?.id;
       if (!userId) {
         // Safari on the phone signs in through Authentik, then lands back here and gets the pass.
         res.redirect(302, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
@@ -166,22 +138,11 @@ export function createApp({ services, webDist }: AppOptions) {
   // ------------------------------------------------------------------ REST API
 
   const api = express.Router();
-  const bearer = requireBearerAuth({ verifier: oauth, resourceMetadataUrl });
 
   // Session cookie (the web UI) or Bearer token (API tokens and OAuth access tokens).
   api.use((req, res, next) => {
     if (req.headers.authorization) {
-      bearer(req, res, async () => {
-        const id = req.auth?.extra?.userId;
-        const user = typeof id === "string" ? await services.getUser(id) : null;
-        if (!user) {
-          res.status(401).json({ error: "unknown user" });
-          return;
-        }
-        req.user = user;
-        req.via = req.auth?.extra?.via === "api-token" ? "api-token" : "oauth";
-        next();
-      });
+      bearer.require(req, res, next);
       return;
     }
     if (!req.user) {
@@ -389,15 +350,10 @@ export function createApp({ services, webDist }: AppOptions) {
 
   app.post(
     "/mcp",
-    requireBearerAuth({ verifier: oauth, resourceMetadataUrl }),
+    bearer.require,
     express.json({ limit: "12mb" }),
     wrap(async (req, res) => {
-      const id = req.auth?.extra?.userId;
-      if (typeof id !== "string" || !(await services.getUser(id))) {
-        res.status(401).json({ error: "unknown user" });
-        return;
-      }
-      const server = createMcpServer(services, id);
+      const server = createMcpServer(services, userId(req));
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,

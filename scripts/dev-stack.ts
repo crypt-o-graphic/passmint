@@ -37,6 +37,8 @@ Object.assign(process.env, {
   OIDC_CLIENT_SECRET: "dev",
   OIDC_ALLOW_INSECURE: "true",
   OIDC_ALLOWED_GROUPS: "passmint-users",
+  MCP_AUTH_ISSUER: idp.issuer.url,
+  MCP_AUTH_JWKS_URL: `${idp.issuer.url}/jwks`,
   APPLE_TEAM_ID: TEST_TEAM_ID,
   APPLE_PASS_TYPE_ID: TEST_PASS_TYPE_ID,
   SIGNER_P12_PATH: certs.p12Path,

@@ -117,9 +117,9 @@ export function ConnectPage({ me }: { me: Me }) {
       <Card className={styles.card}>
         <Subtitle2>MCP server</Subtitle2>
         <Body1>
-          Agents connect to <code>{me.mcp_url}</code> and sign in with your Authentik account the
-          first time (OAuth, with an approval screen here). Seven tools: upload_file, list_assets,
-          save_pass, list_passes, mint_pass, stamp_pass and delete.
+          Claude connects to <code>{me.mcp_url}</code> and signs in with your Authentik account the
+          first time. Seven tools: upload_file, list_assets, save_pass, list_passes, mint_pass,
+          stamp_pass and delete.
         </Body1>
         <Caption1>Claude Code</Caption1>
         <Copyable text={`claude mcp add --transport http passmint ${me.mcp_url}`} />
@@ -129,8 +129,8 @@ export function ConnectPage({ me }: { me: Me }) {
         </Caption1>
         <Copyable text={me.mcp_url} />
         <Caption1>
-          Other clients that only take a static token can send an API token from below as{" "}
-          <code>Authorization: Bearer pm_…</code>.
+          Only Claude and Claude Code can sign in this way. Other clients can send an API token from
+          below as <code>Authorization: Bearer pm_…</code>.
         </Caption1>
       </Card>
 
