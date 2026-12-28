@@ -16,7 +16,7 @@ oidc:
   allowedGroups: []
 
 # Claude's sign-in at /mcp. Authentik issues the tokens and passmint only checks them; the README
-# covers the Authentik side. Leave issuer empty to allow only API tokens there.
+# covers the Authentik side. Leave issuer empty to close /mcp.
 mcpAuth:
   issuer: "" # the tokens' `iss` claim, exactly, e.g. https://auth.example.com/
   jwksUrl: "" # e.g. https://auth.example.com/application/o/claude/jwks/

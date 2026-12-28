@@ -20,7 +20,7 @@ export interface Config {
     /** Accept plain-http issuers (tests and local dev only). */
     allowInsecure: boolean;
   };
-  /** Checks the access tokens Authentik issues to Claude. Null leaves /mcp to API tokens only. */
+  /** Checks the access tokens Authentik issues to Claude. Null closes /mcp. */
   mcpAuth: {
     /** The tokens' `iss` claim, exactly. */
     issuer: string;

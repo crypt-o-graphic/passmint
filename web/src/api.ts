@@ -78,13 +78,6 @@ export interface Me {
   mcp_url: string;
 }
 
-export interface ApiToken {
-  id: string;
-  name: string;
-  created_at: string;
-  last_used_at: string | null;
-}
-
 export class ApiError extends Error {
   constructor(
     message: string,

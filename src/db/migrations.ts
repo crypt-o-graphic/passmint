@@ -101,4 +101,11 @@ export const MIGRATIONS: string[] = [
   CREATE INDEX mints_user ON mints (user_id, created_at DESC);
   CREATE INDEX mints_pass ON mints (pass_id, created_at DESC);
   `,
+  // Sessions are checked against Authentik again every hour, with the refresh token from login.
+  // Personal API tokens are gone, so nothing outlives someone's place in the group.
+  `
+  ALTER TABLE sessions ADD COLUMN refresh_token text;
+  ALTER TABLE sessions ADD COLUMN checked_at timestamptz;
+  DELETE FROM api_tokens;
+  `,
 ];
