@@ -1,12 +1,13 @@
-import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { strToU8, zipSync } from "fflate";
 import { OAuth2Server } from "oauth2-mock-server";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
+import { CLAUDE_CLIENT_IDS } from "../src/auth/tokens.js";
+import { loadConfig } from "../src/config.js";
 import { type Db, migrate, openDb } from "../src/db/index.js";
 import { loadSigner } from "../src/passes/signer.js";
 import { Services } from "../src/services.js";
@@ -77,6 +78,11 @@ beforeAll(async () => {
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const config = testConfig({ publicUrl: base });
   config.oidc = { ...config.oidc, issuer: oidc.issuer.url!, allowedGroups: ["passmint-users"] };
+  config.mcpAuth = {
+    issuer: oidc.issuer.url!,
+    jwksUrl: `${oidc.issuer.url}/jwks`,
+    clientIds: CLAUDE_CLIENT_IDS,
+  };
   db = await openDb("", ":memory:");
   await migrate(db);
   const storage = config.storage as { kind: "fs"; dir: string };
@@ -239,105 +245,45 @@ describe("REST API", () => {
   });
 });
 
-describe("MCP over OAuth", () => {
-  async function connect(): Promise<{
-    client: Client;
-    accessToken: string;
-    refreshToken: string;
-    clientId: string;
-  }> {
-    const meta = await json(await fetch(`${base}/.well-known/oauth-protected-resource/mcp`));
-    expect(meta.resource).toBe(`${base}/mcp`);
-    const as = await json(await fetch(`${base}/.well-known/oauth-authorization-server`));
-    expect(as.registration_endpoint).toBe(`${base}/register`);
-
-    const redirectUri = "http://127.0.0.1:33418/callback";
-    const reg = await fetch(as.registration_endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        client_name: "Test Agent",
-        redirect_uris: [redirectUri],
-        token_endpoint_auth_method: "none",
-      }),
+describe("MCP with tokens from Authentik", () => {
+  /** An access token as Authentik would issue it to Claude for the current `sub` and `groups`. */
+  function claudeToken(claims: Record<string, unknown> = {}, expiresIn = 3600) {
+    return oidc.issuer.buildToken({
+      expiresIn,
+      scopesOrTransform: (_header, payload) => {
+        Object.assign(payload, {
+          sub,
+          aud: CLAUDE_CLIENT_IDS[0],
+          scope: "passmint offline_access",
+          groups,
+          preferred_username: `user-${sub}`,
+          ...claims,
+        });
+      },
     });
-    expect(reg.status).toBe(201);
-    const { client_id: clientId } = await json(reg);
+  }
 
-    const verifier = randomBytes(32).toString("base64url");
-    const challenge = createHash("sha256").update(verifier).digest("base64url");
-    const authorize = new URL(as.authorization_endpoint);
-    authorize.search = new URLSearchParams({
-      response_type: "code",
-      client_id: clientId,
-      redirect_uri: redirectUri,
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      state: "st4te",
-      resource: `${base}/mcp`,
-    }).toString();
-
-    // Not signed in yet: /authorize → consent → Authentik login → back to consent.
-    const browser = new Browser();
-    const consent = await browser.follow(authorize.href);
-    expect(consent.status).toBe(200);
-    const html = await consent.text();
-    expect(html).toContain("Test Agent");
-    const request = /name="request" value="([^"]+)"/.exec(html)?.[1];
-    const csrf = /name="csrf" value="([^"]+)"/.exec(html)?.[1];
-    expect(request && csrf).toBeTruthy();
-
-    const approved = await browser.fetch(`${base}/oauth/consent`, {
+  async function listTools(token?: string): Promise<Response> {
+    return fetch(`${base}/mcp`, {
       method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ request: request!, csrf: csrf!, action: "approve" }).toString(),
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
-    expect(approved.status).toBe(302);
-    const back = new URL(approved.headers.get("location")!);
-    expect(back.origin + back.pathname).toBe(redirectUri);
-    expect(back.searchParams.get("state")).toBe("st4te");
-    const code = back.searchParams.get("code")!;
+  }
 
-    const tokenRes = await fetch(as.token_endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        code,
-        code_verifier: verifier,
-        client_id: clientId,
-        redirect_uri: redirectUri,
-      }).toString(),
-    });
-    expect(tokenRes.status).toBe(200);
-    const tokens = await json(tokenRes);
-
-    // Codes are single use.
-    const replay = await fetch(as.token_endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        code,
-        code_verifier: verifier,
-        client_id: clientId,
-        redirect_uri: redirectUri,
-      }).toString(),
-    });
-    expect(replay.status).toBe(400);
-
+  async function connect(): Promise<{ client: Client; accessToken: string }> {
+    const accessToken = await claudeToken();
     const client = new Client({ name: "test", version: "1.0.0" });
     await client.connect(
       new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
-        requestInit: { headers: { authorization: `Bearer ${tokens.access_token}` } },
+        requestInit: { headers: { authorization: `Bearer ${accessToken}` } },
       }),
     );
-    return {
-      client,
-      accessToken: tokens.access_token,
-      refreshToken: tokens.refresh_token,
-      clientId,
-    };
+    return { client, accessToken };
   }
 
   function parse(result: Awaited<ReturnType<Client["callTool"]>>) {
@@ -346,21 +292,100 @@ describe("MCP over OAuth", () => {
     return JSON.parse(content[0]?.text ?? "null");
   }
 
-  it("rejects unauthenticated MCP requests with resource metadata", async () => {
-    const res = await fetch(`${base}/mcp`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-    });
+  it("sends clients without a token to Authentik", async () => {
+    const res = await listTools();
     expect(res.status).toBe(401);
-    expect(res.headers.get("www-authenticate")).toContain("oauth-protected-resource/mcp");
+    const challenge = res.headers.get("www-authenticate");
+    expect(challenge).toContain(`${base}/.well-known/oauth-protected-resource/mcp`);
+    expect(challenge).toContain('scope="passmint offline_access"');
+    const meta = await json(await fetch(`${base}/.well-known/oauth-protected-resource/mcp`));
+    expect(meta.resource).toBe(`${base}/mcp`);
+    expect(meta.authorization_servers).toEqual([oidc.issuer.url]);
   });
 
-  it("registers, consents, and mints a pass through the tools", async () => {
-    const { client, accessToken, refreshToken, clientId } = await connect();
+  it("issues no tokens itself", async () => {
+    for (const path of [
+      "/.well-known/oauth-authorization-server",
+      "/authorize",
+      "/token",
+      "/register",
+      "/revoke",
+      "/oauth/consent",
+    ]) {
+      expect((await fetch(`${base}${path}`, { method: "POST" })).status, path).toBe(404);
+    }
+  });
+
+  it("accepts Claude, Claude Code and API tokens", async () => {
+    expect((await listTools(await claudeToken())).status).toBe(200);
+    expect((await listTools(await claudeToken({ aud: CLAUDE_CLIENT_IDS[1] }))).status).toBe(200);
+    const { browser } = await login();
+    const { csrf, user } = await json(await browser.fetch(`${base}/api/v1/me`));
+    expect(user.username).toBe("user-authentik-user-1");
+    const created = await browser.fetch(`${base}/api/v1/tokens`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-passmint-csrf": csrf },
+      body: JSON.stringify({ name: "other client" }),
+    });
+    expect((await listTools((await json(created)).token)).status).toBe(200);
+  });
+
+  it("refuses tokens that aren't valid here", async () => {
+    const good = await claudeToken();
+    const [header, payload, signature] = good.split(".") as [string, string, string];
+    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const altered = { ...JSON.parse(Buffer.from(payload, "base64url").toString()), sub: "admin" };
+    const bad = {
+      nonsense: "nonsense",
+      "another client": await claudeToken({ aud: "some-other-client" }),
+      "the website's own client": await claudeToken({ aud: "passmint" }),
+      "another issuer": await claudeToken({ iss: "https://elsewhere.example/" }),
+      expired: await claudeToken({}, -300),
+      "never expires": await claudeToken({ exp: undefined }),
+      "no subject": await claudeToken({ sub: undefined }),
+      "empty subject": await claudeToken({ sub: "" }),
+      altered: `${header}.${encode(altered)}.${signature}`,
+      unsigned: `${encode({ alg: "none", typ: "JWT" })}.${payload}.`,
+    };
+    for (const [name, token] of Object.entries(bad)) {
+      expect((await listTools(token)).status, name).toBe(401);
+    }
+  });
+
+  it("refuses genuine tokens for another server or another person", async () => {
+    for (const scope of ["readsmart offline_access", "passmint-lite", undefined]) {
+      const res = await listTools(await claudeToken({ scope }));
+      expect(res.status, String(scope)).toBe(403);
+      expect(res.headers.get("www-authenticate")).toContain("insufficient_scope");
+    }
+    for (const group of [["someone-else"], ["Passmint-Users"], [], undefined, "passmint-users"]) {
+      const res = await listTools(await claudeToken({ sub: "outsider-2", groups: group }));
+      expect(res.status, String(group)).toBe(403);
+      // Signing in again wouldn't help, so the client isn't told to.
+      expect(res.headers.get("www-authenticate")).toBeNull();
+    }
+    expect(await db.query("SELECT 1 FROM users WHERE sub = 'outsider-2'")).toEqual([]);
+  });
+
+  it("gives someone the same account from Claude and from the website", async () => {
+    sub = "claude-first";
+    try {
+      expect((await listTools(await claudeToken())).status).toBe(200);
+      const [fromClaude] = await db.query<{ id: string }>(
+        "SELECT id FROM users WHERE sub = 'claude-first'",
+      );
+      const { browser } = await login();
+      const me = await json(await browser.fetch(`${base}/api/v1/me`));
+      expect(me.user.username).toBe("user-claude-first");
+      const users = await db.query("SELECT id FROM users WHERE sub = 'claude-first'");
+      expect(users).toEqual([fromClaude]);
+    } finally {
+      sub = "authentik-user-1";
+    }
+  });
+
+  it("mints a pass through the tools", async () => {
+    const { client, accessToken } = await connect();
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
     expect(tools).toEqual([
       "delete",
@@ -440,27 +465,6 @@ describe("MCP over OAuth", () => {
     const bad = await client.callTool({ name: "mint_pass", arguments: { pass_id: "pass_nope" } });
     expect(bad.isError).toBe(true);
 
-    // Refresh tokens rotate.
-    const refreshed = await fetch(`${base}/token`, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: refreshToken,
-        client_id: clientId,
-      }).toString(),
-    });
-    expect(refreshed.status).toBe(200);
-    const again = await fetch(`${base}/token`, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: refreshToken,
-        client_id: clientId,
-      }).toString(),
-    });
-    expect(again.status).toBe(400);
     await client.close();
   });
 
@@ -481,5 +485,37 @@ describe("MCP over OAuth", () => {
     } finally {
       sub = "authentik-user-1";
     }
+  });
+});
+
+describe("MCP sign-in settings", () => {
+  const settings: Record<string, string> = {
+    SECRET_KEY: "x",
+    OIDC_ISSUER: "https://auth.example.com/application/o/passmint/",
+    OIDC_CLIENT_ID: "x",
+    OIDC_CLIENT_SECRET: "x",
+    APPLE_TEAM_ID: "x",
+    APPLE_PASS_TYPE_ID: "x",
+    OIDC_ALLOWED_GROUPS: "",
+    MCP_AUTH_ISSUER: "",
+    MCP_AUTH_JWKS_URL: "",
+  };
+  const load = (extra: Record<string, string> = {}) => {
+    for (const [name, value] of Object.entries({ ...settings, ...extra })) vi.stubEnv(name, value);
+    try {
+      return loadConfig();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  };
+
+  it("is optional, but needs its keys and a group", () => {
+    expect(load().mcpAuth).toBeNull();
+    const issuer = { MCP_AUTH_ISSUER: "https://auth.example.com/" };
+    const keys = { MCP_AUTH_JWKS_URL: "https://auth.example.com/jwks/" };
+    const allowed = { OIDC_ALLOWED_GROUPS: "passmint-users" };
+    expect(() => load({ ...issuer, ...keys })).toThrow("OIDC_ALLOWED_GROUPS");
+    expect(() => load({ ...issuer, ...allowed })).toThrow("MCP_AUTH_JWKS_URL");
+    expect(load({ ...issuer, ...keys, ...allowed }).mcpAuth?.clientIds).toEqual(CLAUDE_CLIENT_IDS);
   });
 });

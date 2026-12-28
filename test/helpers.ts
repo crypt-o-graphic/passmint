@@ -75,6 +75,7 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
       allowedGroups: [],
       allowInsecure: true,
     },
+    mcpAuth: null,
     storage: { kind: "fs", dir: join(dir, "blobs") },
     signing: {
       teamId: TEST_TEAM_ID,

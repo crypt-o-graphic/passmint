@@ -5,7 +5,7 @@ Mint signed Apple Wallet passes (`.pkpass`) for friends. One container serves:
 - **Web UI** (React + Fluent UI 9): design a pass field by field with a live preview, upload art,
   mint, and share a QR code or link that opens "Add to Apple Wallet" on an iPhone.
 - **REST API** at `/api/v1`, with personal API tokens.
-- **MCP server** at `/mcp` (Streamable HTTP) with OAuth 2.1, so Claude and other agents can make
+- **MCP server** at `/mcp` (Streamable HTTP) with Authentik sign-in for Claude, so agents can make
   passes on a user's behalf.
 
 Sign-in is Authentik (any OIDC provider works). The Apple Pass Type ID certificate stays on the
@@ -32,16 +32,35 @@ server, so nobody else needs it.
 | `delete`      | remove an asset, design or signed copy                                       |
 
 Connect: `claude mcp add --transport http passmint https://pass.example.com/mcp`, or add
-the same URL as a custom connector in Claude. The first call opens an Authentik login and a
-Passmint approval screen.
+the same URL as a custom connector in Claude. The first call opens Authentik to sign in and
+approve. Other MCP clients can send a personal API token as `Authorization: Bearer pm_…`.
 
 ### How MCP auth works
 
-MCP clients need dynamic client registration, which Authentik does not offer, so Passmint is
-its own small OAuth authorization server (`/register`, `/authorize`, `/token`, `/revoke`, plus
-RFC 8414/9728 metadata). `/authorize` sends the user to a consent page that requires a normal
-Passmint web session, and that session only comes from an Authentik login. Access tokens last an
-hour; refresh tokens 30 days and rotate on use.
+Authentik signs people in and issues Claude's tokens. Passmint only checks them, on every request:
+signature, issuer, client, the `passmint` scope and the groups in `OIDC_ALLOWED_GROUPS`. Authentik
+puts the current groups in each new token, so someone removed from the group loses access when
+their token runs out. The website has its own login and session, separate from this.
+
+Only Claude and Claude Code can sign in. In Authentik:
+
+1. Create a scope mapping named `passmint` that returns `groups`, `preferred_username`, `name` and
+   `email`. Someone who connects Claude before visiting the website gets their account from these.
+2. Create two public OAuth2 providers with global issuer mode, the `authorization_code` and
+   `refresh_token` grants, and the `passmint` and `offline_access` scopes. Use the same subject
+   mode as the website's provider, or people get a second account. Give each an application, and
+   bind the groups that may sign in.
+
+   | Client ID                                             | Redirect URI                                                   |
+   | ----------------------------------------------------- | -------------------------------------------------------------- |
+   | `https://claude.ai/oauth/mcp-oauth-client-metadata`   | `https://claude.ai/api/mcp/auth_callback` (strict)             |
+   | `https://claude.ai/oauth/claude-code-client-metadata` | `http://(localhost\|127\.0\.0\.1):[0-9]{1,5}/callback` (regex) |
+
+   Authentik allows each client ID once, so all your MCP servers share these two.
+3. Serve `/.well-known/oauth-authorization-server` on Authentik's host: a static JSON file with
+   Authentik's endpoints, `"client_id_metadata_document_supported": true` and
+   `"token_endpoint_auth_methods_supported": ["none"]`. Claude needs it, and
+   [Authentik doesn't publish it yet](https://github.com/goauthentik/authentik/issues/27431).
 
 Uploads go out of band: `upload_file` reserves an asset and returns an HMAC-signed `PUT` URL
 that accepts one file and expires after 15 minutes.
@@ -57,6 +76,8 @@ that accepts one file and expires after 15 minutes.
 | `S3_BUCKET`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | optional S3 storage                                                   |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`                  | Authentik provider                                                    |
 | `OIDC_ALLOWED_GROUPS`                                                  | comma-separated; users must be in one (the `groups` claim)            |
+| `MCP_AUTH_ISSUER`, `MCP_AUTH_JWKS_URL`                                 | checks Claude's tokens; empty allows only API tokens at `/mcp`        |
+| `MCP_AUTH_CLIENT_IDS`                                                  | OAuth clients to accept; default Claude and Claude Code               |
 | `APPLE_TEAM_ID`, `APPLE_PASS_TYPE_ID`                                  | from the Apple developer account                                      |
 | `SIGNER_P12_PATH`, `SIGNER_P12_PASSWORD`                               | the Pass Type ID cert + key (or `SIGNER_CERT_PATH`/`SIGNER_KEY_PATH`) |
 | `WWDR_CERT_PATH`                                                       | Apple WWDR G4, bundled at `certs/AppleWWDRCAG4.pem`                   |
@@ -113,7 +134,8 @@ With Flux, point an `ImagePolicy` at `ghcr.io/unrealjune/passmint` (semver) and 
 `ImageUpdateAutomation` bump the HelmRelease's chart version; image and chart versions always match.
 
 In the OIDC provider, register `https://<host>/auth/callback` as the redirect URI, request the
-`openid profile email` scopes, and include a `groups` claim if you use `oidc.allowedGroups`.
+`openid profile email` scopes, and include a `groups` claim if you use `oidc.allowedGroups`. For
+Claude, see [How MCP auth works](#how-mcp-auth-works).
 
 Dependabot checks for updates daily. `dependabot-merge.yml` merges a PR once CI passes: minor and
 patch updates right away, major ones after 48 hours open (label a PR `hold` to keep it), and then

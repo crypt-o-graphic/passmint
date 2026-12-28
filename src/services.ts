@@ -122,6 +122,15 @@ export class Services {
     return rows[0] as User;
   }
 
+  /** The person an access token names, created if this is their first visit. */
+  async userForClaims(claims: Parameters<Services["upsertUser"]>[0]): Promise<User> {
+    const rows = await this.deps.db.query<User>(
+      "SELECT id, sub, username, email, name FROM users WHERE sub = $1",
+      [claims.sub],
+    );
+    return rows[0] ?? this.upsertUser(claims);
+  }
+
   async getUser(id: string): Promise<User | null> {
     const rows = await this.deps.db.query<User>(
       "SELECT id, sub, username, email, name FROM users WHERE id = $1",
@@ -561,21 +570,11 @@ export class Services {
     return rows.length > 0;
   }
 
-  /** Removes expired sessions, OAuth codes/tokens and never-used upload reservations. */
+  /** Removes expired sessions and never-used upload reservations. */
   async cleanup(): Promise<void> {
     const db = this.deps.db;
     await db.query("DELETE FROM sessions WHERE expires_at < now()");
-    await db.query("DELETE FROM oauth_requests WHERE expires_at < now()");
-    await db.query("DELETE FROM oauth_codes WHERE expires_at < now()");
-    await db.query("DELETE FROM oauth_tokens WHERE expires_at < now()");
     await db.query("DELETE FROM assets WHERE status = 'pending' AND expires_at < now()");
-    // Registration is open (MCP clients self-register), so drop registrations that never
-    // got a user's consent within a day.
-    await db.query(
-      `DELETE FROM oauth_clients c WHERE c.created_at < now() - interval '1 day'
-       AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id = c.client_id)
-       AND NOT EXISTS (SELECT 1 FROM oauth_codes o WHERE o.client_id = c.client_id)`,
-    );
   }
 }
 
