@@ -34,7 +34,7 @@ import { StampPage } from "./pages/Stamp";
 import { navigate, usePath } from "./router";
 
 /** Override at build time (VITE_SOURCE_URL) if you deploy a modified version. */
-const SOURCE_URL = import.meta.env.VITE_SOURCE_URL ?? "https://github.com/unrealJune/passmint";
+const SOURCE_URL = import.meta.env.VITE_SOURCE_URL ?? "https://github.com/crypt-o-graphic/passmint";
 
 const useStyles = makeStyles({
   header: {

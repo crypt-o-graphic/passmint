@@ -5,7 +5,7 @@ type: application
 # CI sets version and appVersion to the release version; the image tag defaults to appVersion.
 version: 0.0.0
 appVersion: "0.0.0"
-home: https://github.com/unrealJune/passmint
+home: https://github.com/crypt-o-graphic/passmint
 sources:
-  - https://github.com/unrealJune/passmint
+  - https://github.com/crypt-o-graphic/passmint
 keywords: [apple-wallet, pkpass, passkit, mcp, oidc]

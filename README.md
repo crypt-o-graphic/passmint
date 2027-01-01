@@ -116,7 +116,7 @@ a semver tag picked from Conventional Commit subjects (`feat:` minor, `feat!:` m
 patch), a multi-arch image and a Helm chart with the same version:
 
 ```bash
-helm install passmint oci://ghcr.io/unrealjune/charts/passmint --version <version> \
+helm install passmint oci://ghcr.io/crypt-o-graphic/charts/passmint --version <version> \
   --namespace passmint --create-namespace \
   --set publicUrl=https://pass.example.com \
   --set oidc.issuer=https://auth.example.com/application/o/passmint/ \
@@ -129,7 +129,7 @@ The chart expects two secrets you create yourself: `passmint-secrets` (`secret-k
 `oidc-client-secret`, optional `database-url`) and `passmint-signer` (`signer.p12`, `password`).
 See `chart/passmint/values.yaml`. Run one replica; it keeps files on a ReadWriteOnce volume.
 
-With Flux, point an `ImagePolicy` at `ghcr.io/unrealjune/passmint` (semver) and let
+With Flux, point an `ImagePolicy` at `ghcr.io/crypt-o-graphic/passmint` (semver) and let
 `ImageUpdateAutomation` bump the HelmRelease's chart version; image and chart versions always match.
 
 In the OIDC provider, register `https://<host>/auth/callback` as the redirect URI, request the
