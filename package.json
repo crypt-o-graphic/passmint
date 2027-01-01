@@ -64,9 +64,9 @@
   "license": "AGPL-3.0-only",
   "repository": {
     "type": "git",
-    "url": "https://github.com/unrealJune/passmint.git"
+    "url": "https://github.com/crypt-o-graphic/passmint.git"
   },
-  "homepage": "https://github.com/unrealJune/passmint",
+  "homepage": "https://github.com/crypt-o-graphic/passmint",
   "overrides": {
     "joi": "17.13.9"
   }

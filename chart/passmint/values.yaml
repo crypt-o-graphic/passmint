@@ -1,5 +1,5 @@
 image:
-  repository: ghcr.io/unrealjune/passmint
+  repository: ghcr.io/crypt-o-graphic/passmint
   # Defaults to the chart's appVersion.
   tag: ""
   pullPolicy: IfNotPresent
