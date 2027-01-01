@@ -75,6 +75,9 @@ export interface Deps {
   signer: SignerIdentity;
 }
 
+/** How long the file stays fetchable once a public link is used, so a dropped download can retry. */
+const CLAIMED_FILE_TTL_MS = 5 * 60 * 1000;
+
 const ASSET_COLUMNS = "id, kind, status, filename, content_type, size, width, height, created_at";
 
 function iso(value: unknown): string {
@@ -482,6 +485,62 @@ export class Services {
     };
   }
 
+  /**
+   * A link that gives the pass to whoever uses it first, without signing in. Unlike downloadLink
+   * it is recorded in the database, which is what lets it work only once.
+   */
+  async createPublicLink(userId: string, mintId: string) {
+    const token = randomToken(18);
+    const expiresAt = new Date(Date.now() + this.config.limits.downloadTtlSeconds * 1000);
+    const rows = await this.deps.db.query(
+      `INSERT INTO public_links (token_hash, mint_id, expires_at)
+       SELECT $1, id, $4 FROM mints WHERE id = $2 AND user_id = $3
+       RETURNING mint_id`,
+      [sha256(token), mintId, userId, expiresAt],
+    );
+    if (!rows.length) throw new UserError(`mint ${mintId} not found`, 404);
+    return {
+      download_url: `${this.config.publicUrl}/d/p/${token}`,
+      download_expires_at: expiresAt.toISOString(),
+    };
+  }
+
+  /** What an unused public link is for. Looking does not use it up. */
+  async peekPublicLink(token: string): Promise<{ description: string } | null> {
+    const rows = await this.deps.db.query<{ description: string }>(
+      `SELECT m.description FROM public_links l JOIN mints m ON m.id = l.mint_id
+       WHERE l.token_hash = $1 AND l.used_at IS NULL AND l.expires_at > now()`,
+      [sha256(token)],
+    );
+    return rows[0] ?? null;
+  }
+
+  /** Uses up a public link and returns a token that fetches the file for a few minutes. */
+  async claimPublicLink(token: string): Promise<string | null> {
+    // One statement, so of two people who tap at the same moment only one gets the pass.
+    const rows = await this.deps.db.query<{ mint_id: string }>(
+      `UPDATE public_links SET used_at = now()
+       WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()
+       RETURNING mint_id`,
+      [sha256(token)],
+    );
+    if (!rows[0]) return null;
+    return signToken(this.config.secret, "claimed", {
+      m: rows[0].mint_id,
+      e: Date.now() + CLAIMED_FILE_TTL_MS,
+    });
+  }
+
+  async readClaimedMint(token: string) {
+    const claims = verifyToken<{ m: string; e: number }>(this.config.secret, "claimed", token);
+    if (!claims) return null;
+    const rows = await this.deps.db.query<{ user_id: string }>(
+      "SELECT user_id FROM mints WHERE id = $1",
+      [claims.m],
+    );
+    return rows[0] ? this.readMint(rows[0].user_id, claims.m) : null;
+  }
+
   async listMints(userId: string, passId?: string): Promise<MintRecord[]> {
     const rows = await this.deps.db.query<MintRecord>(
       `SELECT id, pass_id, source, serial, description, size, created_at FROM mints
@@ -523,10 +582,11 @@ export class Services {
     return rows.length > 0;
   }
 
-  /** Removes expired sessions and never-used upload reservations. */
+  /** Removes expired sessions and public links, and never-used upload reservations. */
   async cleanup(): Promise<void> {
     const db = this.deps.db;
     await db.query("DELETE FROM sessions WHERE expires_at < now()");
+    await db.query("DELETE FROM public_links WHERE expires_at < now()");
     await db.query("DELETE FROM assets WHERE status = 'pending' AND expires_at < now()");
   }
 }

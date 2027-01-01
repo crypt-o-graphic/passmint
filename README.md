@@ -18,17 +18,29 @@ server, so nobody else needs it.
 | Images         | one large image per slot; resized to @1x/@2x/@3x                         | used byte for byte                                                                                                                    |
 | Server changes | writes all of `pass.json`                                                | replaces `passTypeIdentifier`/`teamIdentifier`, drops `webServiceURL`/`authenticationToken`, rebuilds `manifest.json` and `signature` |
 
+## Download links
+
+A download link normally asks for a Passmint sign-in, works only for the account that minted the
+pass, and can be opened any number of times until it expires.
+
+To give a pass to someone without an account, turn on **Public single-use link** after minting (or
+call `create_public_link`, or `POST /api/v1/mints/:id/link` with `{"public": true}`). Whoever uses it
+first gets the pass. Opening the link only shows a page, so chat previews don't use it up; tapping
+**Get pass** does. The download itself can be retried for five minutes after that. Unused links
+expire after `DOWNLOAD_TTL_SECONDS`, and deleting the signed copy ends them at once.
+
 ## MCP tools
 
-| Tool          | Does                                                                         |
-| ------------- | ---------------------------------------------------------------------------- |
-| `upload_file` | returns a single-use `curl` command (or takes `data_base64` for small files) |
-| `list_assets` | your uploads                                                                 |
-| `save_pass`   | create or replace a design from a PassSpec                                   |
-| `list_passes` | designs; with `pass_id`, its spec and signed copies with fresh links         |
-| `mint_pass`   | sign a design → `download_url`                                               |
-| `stamp_pass`  | sign a bundle zip, or `pass_json` + `files`                                  |
-| `delete`      | remove an asset, design or signed copy                                       |
+| Tool                 | Does                                                                         |
+| -------------------- | ---------------------------------------------------------------------------- |
+| `upload_file`        | returns a single-use `curl` command (or takes `data_base64` for small files) |
+| `list_assets`        | your uploads                                                                 |
+| `save_pass`          | create or replace a design from a PassSpec                                   |
+| `list_passes`        | designs; with `pass_id`, its spec and signed copies with fresh links         |
+| `mint_pass`          | sign a design → `download_url`                                               |
+| `stamp_pass`         | sign a bundle zip, or `pass_json` + `files`                                  |
+| `create_public_link` | link to a signed copy that needs no sign-in and works once                   |
+| `delete`             | remove an asset, design or signed copy                                       |
 
 Connect: `claude mcp add --transport http passmint https://pass.example.com/mcp`, or add
 the same URL as a custom connector in Claude. The first call opens Authentik to sign in and

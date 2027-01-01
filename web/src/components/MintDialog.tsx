@@ -12,12 +12,16 @@ import {
   MessageBar,
   MessageBarBody,
   makeStyles,
+  Spinner,
+  Switch,
   tokens,
 } from "@fluentui/react-components";
 import { ArrowDownloadRegular, CopyRegular } from "@fluentui/react-icons";
 import QRCode from "qrcode";
 import { useEffect, useState } from "react";
-import type { Mint } from "../api";
+import { api, describeError, type Mint } from "../api";
+
+type Link = Required<Pick<Mint, "download_url" | "download_expires_at">>;
 
 const useStyles = makeStyles({
   content: {
@@ -34,16 +38,58 @@ export function MintDialog({ mint, onClose }: { mint: Mint | null; onClose: () =
   const styles = useStyles();
   const [qr, setQr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [isPublic, setIsPublic] = useState(false);
+  const [publicLink, setPublicLink] = useState<Link | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each opened pass starts afresh
+  useEffect(() => {
+    setIsPublic(false);
+    setPublicLink(null);
+    setError(null);
+  }, [mint]);
+
+  const mintId = mint?.id;
+  useEffect(() => {
+    if (!isPublic || publicLink || !mintId) return;
+    let stale = false;
+    api<Link>(`/mints/${mintId}/link`, {
+      method: "POST",
+      body: JSON.stringify({ public: true }),
+    }).then(
+      (link) => {
+        if (!stale) setPublicLink(link);
+      },
+      (e) => {
+        if (stale) return;
+        setError(describeError(e));
+        setIsPublic(false);
+      },
+    );
+    return () => {
+      stale = true;
+    };
+  }, [isPublic, publicLink, mintId]);
+
+  const link = isPublic ? publicLink : mint;
+  const url = link?.download_url;
 
   useEffect(() => {
     setCopied(false);
-    if (mint?.download_url)
-      QRCode.toDataURL(mint.download_url, { margin: 0, width: 200 }).then(setQr);
-  }, [mint]);
+    setQr(null);
+    if (!url) return;
+    let stale = false;
+    QRCode.toDataURL(url, { margin: 0, width: 200 }).then((data) => {
+      if (!stale) setQr(data);
+    });
+    return () => {
+      stale = true;
+    };
+  }, [url]);
 
   const copy = async () => {
-    if (!mint?.download_url) return;
-    await navigator.clipboard.writeText(mint.download_url);
+    if (!url) return;
+    await navigator.clipboard.writeText(url);
     setCopied(true);
   };
 
@@ -54,6 +100,20 @@ export function MintDialog({ mint, onClose }: { mint: Mint | null; onClose: () =
           <DialogTitle>Pass signed</DialogTitle>
           <DialogContent className={styles.content}>
             <Body1>Scan with an iPhone camera, or open the link in Safari, then tap Add.</Body1>
+            <Switch
+              checked={isPublic}
+              onChange={(_, d) => {
+                setError(null);
+                setIsPublic(d.checked);
+              }}
+              label="Public single-use link"
+            />
+            {error && (
+              <MessageBar intent="error">
+                <MessageBarBody>{error}</MessageBarBody>
+              </MessageBar>
+            )}
+            {isPublic && !publicLink && <Spinner size="small" label="Creating link" />}
             {qr && (
               <img
                 className={styles.qr}
@@ -66,7 +126,7 @@ export function MintDialog({ mint, onClose }: { mint: Mint | null; onClose: () =
             <Input
               className={styles.link}
               readOnly
-              value={mint?.download_url ?? ""}
+              value={url ?? ""}
               contentAfter={
                 <Button
                   appearance="transparent"
@@ -79,10 +139,12 @@ export function MintDialog({ mint, onClose }: { mint: Mint | null; onClose: () =
             />
             <Caption1>
               {copied ? "Link copied. " : ""}Serial {mint?.serial}. The link works until{" "}
-              {mint?.download_expires_at
-                ? new Date(mint.download_expires_at).toLocaleString()
+              {link?.download_expires_at
+                ? new Date(link.download_expires_at).toLocaleString()
                 : "it expires"}
-              ; it asks for your Passmint sign-in first.
+              {isPublic
+                ? " or until someone uses it. Anyone who has it can take the pass, with no sign-in."
+                : "; it asks for your Passmint sign-in first."}
             </Caption1>
             {!!mint?.warnings?.length && (
               <MessageBar intent="warning">

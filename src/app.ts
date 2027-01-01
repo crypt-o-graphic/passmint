@@ -12,6 +12,7 @@ import { BearerTokens } from "./auth/tokens.js";
 import { WebAuth } from "./auth/web.js";
 import { log } from "./lib/log.js";
 import { createMcpServer } from "./mcp/server.js";
+import { sendClaimPage, sendLinkGonePage } from "./public-page.js";
 import { type Services, UserError } from "./services.js";
 
 type Handler = (req: Request, res: Response) => Promise<unknown>;
@@ -132,6 +133,42 @@ export function createApp({ services, webDist }: AppOptions) {
       );
       res.setHeader("Cache-Control", "private, no-store");
       res.send(data);
+    }),
+  );
+
+  // Public links: no sign-in, one use. Opening one only shows a page, because chat apps fetch links
+  // to preview them and that must not use it up. The page's button posts back to claim the pass.
+  app.get(
+    "/d/p/:token",
+    wrap(async (req, res) => {
+      const link = await services.peekPublicLink(param(req, "token"));
+      if (link) sendClaimPage(res, link.description);
+      else sendLinkGonePage(res);
+    }),
+  );
+  app.post(
+    "/d/p/:token",
+    wrap(async (req, res) => {
+      const claimed = await services.claimPublicLink(param(req, "token"));
+      if (claimed) res.redirect(303, `/d/f/${claimed}`);
+      else sendLinkGonePage(res);
+    }),
+  );
+  app.get(
+    "/d/f/:token",
+    wrap(async (req, res) => {
+      const found = await services.readClaimedMint(param(req, "token"));
+      if (!found) {
+        sendLinkGonePage(res);
+        return;
+      }
+      res.setHeader("Content-Type", "application/vnd.apple.pkpass");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="${pkpassFilename(found.mint.description)}"`,
+      );
+      res.setHeader("Cache-Control", "private, no-store");
+      res.send(found.data);
     }),
   );
 
@@ -296,7 +333,10 @@ export function createApp({ services, webDist }: AppOptions) {
   );
   api.post(
     "/mints/:id/link",
+    jsonBody,
     json(async (req) => {
+      if (req.body?.public === true)
+        return services.createPublicLink(userId(req), param(req, "id"));
       const { mint } = await services.readMint(userId(req), param(req, "id"));
       return services.downloadLink(userId(req), mint.id);
     }),

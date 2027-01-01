@@ -108,4 +108,16 @@ export const MIGRATIONS: string[] = [
   ALTER TABLE sessions ADD COLUMN checked_at timestamptz;
   DELETE FROM api_tokens;
   `,
+  // Download links that need no sign-in and work once. Only the token's hash is kept.
+  `
+  CREATE TABLE public_links (
+    token_hash text PRIMARY KEY,
+    mint_id text NOT NULL REFERENCES mints(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    used_at timestamptz
+  );
+  CREATE INDEX public_links_mint ON public_links (mint_id);
+  CREATE INDEX public_links_expiry ON public_links (expires_at);
+  `,
 ];
