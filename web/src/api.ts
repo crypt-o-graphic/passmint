@@ -3,11 +3,7 @@
 export type PassStyle = "generic" | "storeCard" | "eventTicket" | "coupon" | "boardingPass";
 export type ImageSlot = "icon" | "logo" | "strip" | "thumbnail" | "background" | "footer";
 export type FieldSection =
-  | "headerFields"
-  | "primaryFields"
-  | "secondaryFields"
-  | "auxiliaryFields"
-  | "backFields";
+  "headerFields" | "primaryFields" | "secondaryFields" | "auxiliaryFields" | "backFields";
 
 export interface Field {
   key?: string;
