@@ -20,7 +20,9 @@ shell. If you have no shell, pass data_base64 instead (small files only).
 mint_pass and stamp_pass return a download_url. Opening it in Safari on an iPhone offers "Add to Apple Wallet";
 opening it signs in to Passmint first, and only the account that minted the pass can download it, so
 mint passes from the account of the person who will add them. Links last about a week; list_passes
-or mint again for a fresh one. With a bearer token you can also GET the download_url directly.`;
+or mint again for a fresh one. With a bearer token you can also GET the download_url directly.
+To give a pass to someone without a Passmint account, call create_public_link with the mint's id: that link needs
+no sign-in and works once, for whoever uses it first.`;
 
 function ok(value: unknown): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }] };
@@ -162,6 +164,19 @@ export function createMcpServer(services: Services, userId: string): McpServer {
       inputSchema: { pass_id: z.string() },
     },
     ({ pass_id }) => run(() => services.mintPass(userId, pass_id)),
+  );
+
+  server.registerTool(
+    "create_public_link",
+    {
+      title: "Create a public single-use link",
+      description:
+        "Create a link to a signed pass (mint_…) that needs no Passmint sign-in and works once. Anyone who has the link can take the pass, so only use this when the user wants to share it with someone who has no account. Opening the link shows a page; tapping Get pass uses it up.",
+      inputSchema: {
+        mint_id: z.string().describe("The id returned by mint_pass or stamp_pass"),
+      },
+    },
+    ({ mint_id }) => run(() => services.createPublicLink(userId, mint_id)),
   );
 
   server.registerTool(

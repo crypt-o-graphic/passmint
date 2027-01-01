@@ -295,6 +295,107 @@ describe("REST API", () => {
     expect(content.headers.get("content-security-policy")).toContain("sandbox");
   });
 
+  describe("public single-use links", () => {
+    async function setup() {
+      const { browser } = await login();
+      const { csrf } = await json(await browser.fetch(`${base}/api/v1/me`));
+      const zip = zipSync({
+        "pass.json": strToU8(
+          JSON.stringify({
+            formatVersion: 1,
+            organizationName: "Friends",
+            description: "<b>Party</b> & more",
+            generic: { primaryFields: [{ key: "a", value: "b" }] },
+          }),
+        ),
+        "icon.png": new Uint8Array(await testImage(29, 29)),
+      });
+      const { mint } = await json(
+        await browser.fetch(`${base}/api/v1/stamp`, {
+          method: "POST",
+          headers: { "content-type": "application/zip", "x-passmint-csrf": csrf },
+          body: zip,
+        }),
+      );
+      const share = (who = browser, token = csrf) =>
+        who.fetch(`${base}/api/v1/mints/${mint.id}/link`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-passmint-csrf": token },
+          body: JSON.stringify({ public: true }),
+        });
+      const url: string = (await json(await share())).download_url;
+      return { browser, csrf, mint, share, url };
+    }
+    const claim = (url: string) => fetch(url, { method: "POST", redirect: "manual" });
+
+    it("gives the pass to one person without signing in", async () => {
+      const { mint, url } = await setup();
+      // Previews and reloads don't use it up.
+      for (let i = 0; i < 3; i++) {
+        const page = await fetch(url);
+        expect(page.status).toBe(200);
+        const html = await page.text();
+        expect(html).toContain("&lt;b&gt;Party&lt;/b&gt; &amp; more");
+        expect(html).not.toContain("<b>");
+      }
+      const claimed = await claim(url);
+      expect(claimed.status).toBe(303);
+      const file = new URL(claimed.headers.get("location") ?? "", base).href;
+      // The download can be retried, but the link itself is spent.
+      for (let i = 0; i < 2; i++) {
+        const res = await fetch(file);
+        expect(res.headers.get("content-type")).toBe("application/vnd.apple.pkpass");
+        expect((await res.arrayBuffer()).byteLength).toBe(mint.size);
+      }
+      expect((await claim(url)).status).toBe(410);
+      expect((await fetch(url)).status).toBe(410);
+    });
+
+    it("lets only one of several simultaneous claims through", async () => {
+      const { url } = await setup();
+      const all = await Promise.all([claim(url), claim(url), claim(url), claim(url)]);
+      expect(all.map((r) => r.status).sort()).toEqual([303, 410, 410, 410]);
+    });
+
+    it("stops working when it expires or the pass is deleted", async () => {
+      const { browser, csrf, mint, share, url } = await setup();
+      await db.query("UPDATE public_links SET expires_at = now() - interval '1 second'");
+      expect((await fetch(url)).status).toBe(410);
+      expect((await claim(url)).status).toBe(410);
+      const unused: string = (await json(await share())).download_url;
+      const used: string = (await json(await share())).download_url;
+      const file = new URL((await claim(used)).headers.get("location") ?? "", base).href;
+      await browser.fetch(`${base}/api/v1/mints/${mint.id}`, {
+        method: "DELETE",
+        headers: { "x-passmint-csrf": csrf },
+      });
+      expect((await claim(unused)).status).toBe(410);
+      expect((await fetch(file)).status).toBe(410);
+    });
+
+    it("can only be created by the pass's owner, and never by default", async () => {
+      const { browser, csrf, mint, share } = await setup();
+      sub = "someone-else";
+      try {
+        const { browser: stranger } = await login();
+        const me = await json(await stranger.fetch(`${base}/api/v1/me`));
+        expect((await share(stranger, me.csrf)).status).toBe(404);
+      } finally {
+        sub = "authentik-user-1";
+      }
+      const res = await browser.fetch(`${base}/api/v1/mints/${mint.id}/link`, {
+        method: "POST",
+        headers: { "x-passmint-csrf": csrf },
+      });
+      const { download_url } = await json(res);
+      expect((await fetch(download_url, { redirect: "manual" })).status).toBe(302);
+      // An owner-only link's token is no good at the public addresses.
+      const token = new URL(download_url).pathname.slice(3);
+      expect((await fetch(`${base}/d/f/${token}`)).status).toBe(410);
+      expect((await claim(`${base}/d/p/${token}`)).status).toBe(410);
+    });
+  });
+
   it("stamps a zip posted as the request body", async () => {
     const { browser } = await login();
     const { csrf } = await json(await browser.fetch(`${base}/api/v1/me`));
@@ -454,6 +555,7 @@ describe("MCP with tokens from Authentik", () => {
     const { client, accessToken } = await connect();
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
     expect(tools).toEqual([
+      "create_public_link",
       "delete",
       "list_assets",
       "list_passes",
@@ -506,6 +608,11 @@ describe("MCP with tokens from Authentik", () => {
       (await fetch(minted.download_url, { headers: { authorization: `Bearer ${accessToken}` } }))
         .status,
     ).toBe(200);
+
+    const open = parse(
+      await client.callTool({ name: "create_public_link", arguments: { mint_id: minted.id } }),
+    );
+    expect((await fetch(open.download_url)).status).toBe(200);
 
     const listed = parse(
       await client.callTool({ name: "list_passes", arguments: { pass_id: saved.pass.id } }),
